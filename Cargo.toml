@@ -12,12 +12,12 @@ categories = ["cryptography"]
 [dependencies]
 aegis = "0.9"
 anyhow = "1"
-argon2 = "0.5"
+argon2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.4"
 hex = "0.4"
 hmac = "0.13"
-x-wing = { version = "0.1.0", features = ["zeroize", "getrandom"] }
+x-wing = { version = "0.1.1", features = ["zeroize", "getrandom"] }
 rpassword = "7"
 sha2 = "0.11"
 subtle = "2"
