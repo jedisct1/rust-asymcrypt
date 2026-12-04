@@ -410,3 +410,74 @@ fn kem_keypair_is_consistent() {
         "KEM keypair written by init must be consistent"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn init_works_when_parent_is_symlink_to_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    let link_dir = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let device = link_dir.join("device.key");
+    let recovery = link_dir.join("recovery.key");
+    run_init(random_init(device.clone(), recovery.clone())).unwrap();
+    assert!(real_dir.join("device.key").exists());
+    assert!(real_dir.join("recovery.key").exists());
+}
+
+#[test]
+fn equal_paths_via_dotdot_rejected_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let a = sub.join("..").join("k.key");
+    let b = dir.path().join("k.key");
+    let err = run_init(random_init(a, b.clone())).expect_err("aliased paths must fail");
+    assert!(format!("{err:#}").contains("must differ"), "got: {err:#}");
+    assert!(!b.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn equal_paths_via_symlink_parent_rejected_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    let link_dir = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let a = link_dir.join("k.key");
+    let b = real_dir.join("k.key");
+    let err = run_init(random_init(a, b.clone())).expect_err("symlink-aliased paths must fail");
+    assert!(format!("{err:#}").contains("must differ"), "got: {err:#}");
+    assert!(!b.exists());
+}
+
+#[test]
+fn argon2_mem_below_minimum_rejected_before_password_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("k.key");
+    let mut args = password_init(key.clone());
+    args.argon2_mem = Some(4);
+    let err = run_init(args).expect_err("mem < 8 KiB must be rejected before prompting");
+    assert!(
+        format!("{err:#}").contains("--argon2-mem must be between"),
+        "got: {err:#}"
+    );
+    assert!(!key.exists());
+}
+
+#[test]
+fn password_mode_existing_output_rejected_before_password_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("k.key");
+    fs::write(&key, b"keep").unwrap();
+    let err = run_init(password_init(key.clone())).expect_err("existing output must fail early");
+    assert!(
+        format!("{err:#}").contains("already exists"),
+        "got: {err:#}"
+    );
+    assert_eq!(fs::read(&key).unwrap(), b"keep");
+}

@@ -46,9 +46,7 @@ impl Output {
             None => Ok(Output::Stdout(BufWriter::new(io::stdout()))),
             Some(p) if p.as_os_str() == "-" => Ok(Output::Stdout(BufWriter::new(io::stdout()))),
             Some(dest) => {
-                if dest.exists() && !force {
-                    bail!("{} exists; pass --force to overwrite", dest.display());
-                }
+                check_overwrite(path, force)?;
                 let parent = parent_or_cwd(dest);
                 let tmp = NamedTempFile::new_in(parent)
                     .with_context(|| format!("creating temp file in {}", parent.display()))?;
@@ -114,6 +112,15 @@ impl CommitOutcome {
     }
 }
 
+pub fn check_overwrite(output: Option<&Path>, force: bool) -> Result<()> {
+    match output {
+        Some(p) if !force && p.as_os_str() != "-" && p.symlink_metadata().is_ok() => {
+            bail!("{} exists; pass --force to overwrite", p.display())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn parent_or_cwd(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -150,10 +157,65 @@ impl Write for Output {
 pub fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
-        match r.read(&mut buf[total..])? {
-            0 => break,
-            n => total += n,
+        match r.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(2).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            self.interrupt_next = true;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_full_retries_on_interrupted() {
+        let mut r = InterruptingReader {
+            data: b"hello world",
+            pos: 0,
+            interrupt_next: true,
+        };
+        let mut buf = [0u8; 32];
+        let n = read_full(&mut r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello world");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_open_rejects_dangling_symlink_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("dangling.asym");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &link).unwrap();
+        let err = match Output::open(Some(&link), false) {
+            Ok(_) => panic!("dangling symlink must be rejected without --force"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("exists"));
+    }
 }

@@ -22,7 +22,6 @@ rpassword = "7"
 sha2 = "0.11"
 subtle = "2"
 tempfile = "3"
-zeroize = { version = "1", features = ["zeroize_derive"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -79,3 +79,37 @@ fn wrong_password_fails() {
         "expected wrong password error, got: {err}"
     );
 }
+
+#[test]
+fn decrypt_rejects_existing_output_before_checking_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("k.key");
+    with_password("right one", || {
+        run_init(password_init(key.clone())).unwrap();
+    });
+    let plain_path = dir.path().join("p");
+    fs::write(&plain_path, b"keep").unwrap();
+    let ct = dir.path().join("p.enc");
+    run_encrypt(EncryptArgs {
+        key_file: key,
+        input: Some(plain_path.clone()),
+        output: Some(ct.clone()),
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        force: false,
+        insecure_perms: false,
+    })
+    .unwrap();
+    let err = with_password("wrong one", || {
+        run_decrypt(DecryptArgs {
+            key_file: None,
+            password: true,
+            input: Some(ct),
+            output: Some(plain_path.clone()),
+            force: false,
+            insecure_perms: false,
+        })
+    })
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("--force"), "got: {err:#}");
+    assert_eq!(fs::read(&plain_path).unwrap(), b"keep");
+}

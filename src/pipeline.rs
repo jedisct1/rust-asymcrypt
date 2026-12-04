@@ -1,17 +1,14 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
 use std::path::Path;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::{DecryptArgs, EncryptArgs, InitArgs, validate_chunk_size};
-use crate::crypto::{
-    self, CIPHER_KEY_LEN, DK_SEED_LEN, FILE_NONCE_LEN, NONCE_LEN, SHARED_SECRET_LEN, TAG_LEN,
-};
+use crate::crypto::{self, CIPHER_KEY_LEN, FILE_NONCE_LEN, NONCE_LEN, TAG_LEN};
 use crate::format::{
     self, Argon2Meta, FINAL_CHUNK_FLAG, Header, PasswordBlob, decode_chunk_framing,
     encode_chunk_framing, new_chunk_ad, update_chunk_ad,
 };
-use crate::io::{Input, Output, parent_or_cwd, read_full};
+use crate::io::{Input, Output, check_overwrite, parent_or_cwd, read_full};
 use crate::key::{
     self, KeyFileFormat, ParsedKeyFile, check_key_permissions, encode_composite_file,
     encode_dk_seed_file, encode_ek_file, parse_key_file,
@@ -63,27 +60,20 @@ pub fn run_init(args: InitArgs) -> Result<()> {
             parallelism,
         };
 
-        let password = Zeroizing::new(read_password("Password: ", true)?);
-        let mut argon2_key = Zeroizing::new(derive_key_from_password(&password, &meta)?);
-        drop(password);
+        let password = read_password("Password: ", true)?;
+        let argon2_key = derive_key_from_password(&password, &meta)?;
 
         let (seed, ek_bytes) = crypto::kem_generate();
-        let mut seed = Zeroizing::new(seed);
-
         let (encrypted_seed, seed_tag) = crypto::wrap_dk_seed(&argon2_key, &seed);
-        seed.zeroize();
-        argon2_key.zeroize();
 
-        let blob = Zeroizing::new(
-            PasswordBlob {
-                encrypted_seed,
-                seed_tag,
-                argon2: meta,
-            }
-            .encode(),
-        );
+        let blob = PasswordBlob {
+            encrypted_seed,
+            seed_tag,
+            argon2: meta,
+        }
+        .encode();
 
-        let file_bytes = Zeroizing::new(encode_composite_file(&ek_bytes, &blob, format));
+        let file_bytes = encode_composite_file(&ek_bytes, &blob, format);
         match key::write_new_file_durable(&args.out, &file_bytes, Some(0o600)) {
             Ok(outcome) => {
                 outcome.warn("device key written");
@@ -93,12 +83,11 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         }
     } else {
         let (seed, ek_bytes) = crypto::kem_generate();
-        let seed = Zeroizing::new(seed);
 
         let mut persisted: Vec<std::path::PathBuf> = Vec::new();
 
         if let Some(rp) = args.recovery_out.as_deref() {
-            let recovery_bytes = Zeroizing::new(encode_dk_seed_file(&seed, format));
+            let recovery_bytes = encode_dk_seed_file(&seed, format);
             match key::write_new_file_durable(rp, &recovery_bytes, Some(0o600)) {
                 Ok(outcome) => {
                     persisted.push(rp.to_path_buf());
@@ -134,7 +123,7 @@ pub fn run_init(args: InitArgs) -> Result<()> {
 
 fn validate_init_path(path: &Path, label: &str) -> Result<()> {
     let parent = parent_or_cwd(path);
-    let parent_meta = std::fs::symlink_metadata(parent).with_context(|| {
+    let parent_meta = std::fs::metadata(parent).with_context(|| {
         format!(
             "{} parent directory {} does not exist or is unreadable",
             label,
@@ -144,20 +133,29 @@ fn validate_init_path(path: &Path, label: &str) -> Result<()> {
     if !parent_meta.is_dir() {
         bail!("{} parent {} is not a directory", label, parent.display());
     }
+    if std::fs::symlink_metadata(path).is_ok() {
+        bail!("{} {} already exists", label, path.display());
+    }
     Ok(())
 }
 
+fn canonical_init_path(path: &Path) -> Result<std::path::PathBuf> {
+    let parent = parent_or_cwd(path);
+    // Some Windows volumes don't support canonicalization.
+    let parent = std::fs::canonicalize(parent).or_else(|_| std::path::absolute(parent))?;
+    Ok(parent.join(path.file_name().unwrap_or_default()))
+}
+
 fn paths_equal(a: &Path, b: &Path) -> Result<bool> {
-    Ok(std::path::absolute(a)? == std::path::absolute(b)?)
+    Ok(canonical_init_path(a)? == canonical_init_path(b)?)
 }
 
 pub fn run_encrypt(args: EncryptArgs) -> Result<()> {
     validate_chunk_size(args.chunk_size)?;
 
-    let mut key_bytes_raw = std::fs::read(&args.key_file)
+    let key_bytes_raw = std::fs::read(&args.key_file)
         .with_context(|| format!("reading {}", args.key_file.display()))?;
     let parsed = parse_key_file(&key_bytes_raw)?;
-    key_bytes_raw.zeroize();
 
     let (ek_bytes, password_blob_bytes) = match &parsed {
         ParsedKeyFile::EncapsulationKey { ek_bytes, .. } => (*ek_bytes, None),
@@ -181,7 +179,6 @@ pub fn run_encrypt(args: EncryptArgs) -> Result<()> {
     let mut output = Output::open(args.output.as_deref(), args.force)?;
 
     let (kem_ct, shared_secret) = crypto::kem_encapsulate(&ek_bytes)?;
-    let shared_secret = Zeroizing::new(shared_secret);
 
     let mut file_nonce = [0u8; FILE_NONCE_LEN];
     getrandom::fill(&mut file_nonce).context("getrandom failed")?;
@@ -202,9 +199,6 @@ pub fn run_encrypt(args: EncryptArgs) -> Result<()> {
     output.write_all(&header_bytes).context("writing header")?;
 
     let (file_key, base_nonce) = crypto::derive_file_secrets(&shared_secret, &file_nonce);
-    let file_key = Zeroizing::new(file_key);
-    let base_nonce = Zeroizing::new(base_nonce);
-    drop(shared_secret);
 
     let mut ctx = ChunkContext::new(&file_key, &base_nonce, &header_bytes);
     encrypt_chunks(&mut input, &mut output, &mut ctx, args.chunk_size as usize)?;
@@ -293,7 +287,7 @@ fn emit_chunk_in_place(
 }
 
 pub fn run_decrypt(args: DecryptArgs) -> Result<()> {
-    let prevalidated_seed: Option<Zeroizing<[u8; DK_SEED_LEN]>> = if args.password {
+    let prevalidated_seed = if args.password {
         if args.key_file.is_some() {
             bail!("either --key-file or --password is required, not both");
         }
@@ -308,7 +302,7 @@ pub fn run_decrypt(args: DecryptArgs) -> Result<()> {
         match parsed {
             ParsedKeyFile::DecapsulationSeed { seed, .. } => {
                 check_key_permissions(path, args.insecure_perms)?;
-                Some(Zeroizing::new(seed))
+                Some(seed)
             }
             ParsedKeyFile::EncapsulationKey { .. } => {
                 bail!(
@@ -328,8 +322,8 @@ pub fn run_decrypt(args: DecryptArgs) -> Result<()> {
     let mut input = Input::open(args.input.as_deref())?;
     let (header, header_bytes) = Header::read(&mut input)?;
 
-    let shared_secret: Zeroizing<[u8; SHARED_SECRET_LEN]> = if let Some(seed) = prevalidated_seed {
-        Zeroizing::new(crypto::kem_decapsulate(&seed, &header.kem_ciphertext))
+    let shared_secret = if let Some(seed) = prevalidated_seed {
+        crypto::kem_decapsulate(&seed, &header.kem_ciphertext)
     } else {
         let blob = header.password_blob.as_ref().ok_or_else(|| {
             anyhow!(
@@ -337,25 +331,15 @@ pub fn run_decrypt(args: DecryptArgs) -> Result<()> {
             )
         })?;
 
-        let mut password = read_password("Password: ", false)?;
-        let argon2_key = Zeroizing::new(derive_key_from_password(&password, &blob.argon2)?);
-        password.zeroize();
-
-        let mut seed = Zeroizing::new(
-            crypto::unwrap_dk_seed(&argon2_key, &blob.encrypted_seed, &blob.seed_tag)
-                .map_err(|_| anyhow!("wrong password"))?,
-        );
-        drop(argon2_key);
-
-        let ss = Zeroizing::new(crypto::kem_decapsulate(&seed, &header.kem_ciphertext));
-        seed.zeroize();
-        ss
+        check_overwrite(args.output.as_deref(), args.force)?;
+        let password = read_password("Password: ", false)?;
+        let argon2_key = derive_key_from_password(&password, &blob.argon2)?;
+        let seed = crypto::unwrap_dk_seed(&argon2_key, &blob.encrypted_seed, &blob.seed_tag)
+            .map_err(|_| anyhow!("wrong password"))?;
+        crypto::kem_decapsulate(&seed, &header.kem_ciphertext)
     };
 
     let (file_key, base_nonce) = crypto::derive_file_secrets(&shared_secret, &header.file_nonce);
-    let file_key = Zeroizing::new(file_key);
-    let base_nonce = Zeroizing::new(base_nonce);
-    drop(shared_secret);
 
     let mut output = Output::open(args.output.as_deref(), args.force)?;
     let mut ctx = ChunkContext::new(&file_key, &base_nonce, &header_bytes);
@@ -422,16 +406,14 @@ fn decrypt_chunks(
         output
             .write_all(&buf[..plain_len])
             .context("writing decrypted chunk")?;
-        chunk_index = next_chunk_index(chunk_index)?;
         if is_final {
             let mut probe = [0u8; 1];
-            let extra = input
-                .read(&mut probe)
-                .context("checking for trailing data")?;
+            let extra = read_full(input, &mut probe).context("checking for trailing data")?;
             if extra != 0 {
                 bail!("trailing bytes after final chunk");
             }
             return Ok(());
         }
+        chunk_index = next_chunk_index(chunk_index)?;
     }
 }

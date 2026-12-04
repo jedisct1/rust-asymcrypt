@@ -2,7 +2,6 @@ use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::Path;
 use tempfile::NamedTempFile;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{DK_SEED_LEN, EK_LEN, PASSWORD_BLOB_LEN};
 use crate::io::{CommitOutcome, parent_or_cwd, sync_dir};
@@ -32,7 +31,7 @@ pub enum ParsedKeyFile {
     },
     Composite {
         ek_bytes: [u8; EK_LEN],
-        password_blob: Zeroizing<Vec<u8>>,
+        password_blob: Vec<u8>,
         format: KeyFileFormat,
     },
     DecapsulationSeed {
@@ -64,7 +63,6 @@ pub fn parse_key_file(bytes: &[u8]) -> Result<ParsedKeyFile> {
         hex::decode_to_slice(&trimmed, &mut decoded).context("invalid hex key")?;
         let parsed = try_parse_raw(&decoded, KeyFileFormat::Hex)?
             .ok_or_else(|| anyhow::anyhow!("hex key payload has unknown type/version"))?;
-        decoded.zeroize();
         return Ok(parsed);
     }
     bail!("not a recognised asymcrypt key file");
@@ -99,7 +97,7 @@ fn try_parse_raw(bytes: &[u8], format: KeyFileFormat) -> Result<Option<ParsedKey
             }
             let mut ek_bytes = [0u8; EK_LEN];
             ek_bytes.copy_from_slice(&body[..EK_LEN]);
-            let password_blob = Zeroizing::new(body[EK_LEN..].to_vec());
+            let password_blob = body[EK_LEN..].to_vec();
             Ok(Some(ParsedKeyFile::Composite {
                 ek_bytes,
                 password_blob,
@@ -149,12 +147,11 @@ pub fn encode_dk_seed_file(seed: &[u8; DK_SEED_LEN], format: KeyFileFormat) -> V
     format_output(raw, format)
 }
 
-fn format_output(mut raw: Vec<u8>, format: KeyFileFormat) -> Vec<u8> {
+fn format_output(raw: Vec<u8>, format: KeyFileFormat) -> Vec<u8> {
     match format {
         KeyFileFormat::Raw => raw,
         KeyFileFormat::Hex => {
             let mut s = hex::encode(&raw).into_bytes();
-            raw.zeroize();
             s.push(b'\n');
             s
         }

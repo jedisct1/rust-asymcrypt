@@ -14,6 +14,9 @@ pub const FLAG_PASSWORD_BLOB: u8 = 1;
 pub const DEFAULT_CHUNK_SIZE: u32 = 1024 * 1024;
 pub const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
 
+pub const MAX_ARGON2_MEM_KIB: u32 = 2 * 1024 * 1024;
+pub const MAX_ARGON2_ITERATIONS: u32 = 64;
+
 pub const HEADER_FIXED_LEN: usize = 8 + 1 + 1 + 1 + 4 + FILE_NONCE_LEN + 2 + KEM_CT_LEN;
 pub const ARGON2_METADATA_LEN: usize = 1 + 16 + 4 + 4 + 4;
 
@@ -51,6 +54,13 @@ impl Argon2Meta {
         let mem_kib = u32::from_le_bytes(buf[17..21].try_into().unwrap());
         let iterations = u32::from_le_bytes(buf[21..25].try_into().unwrap());
         let parallelism = u32::from_le_bytes(buf[25..29].try_into().unwrap());
+        if mem_kib > MAX_ARGON2_MEM_KIB || iterations > MAX_ARGON2_ITERATIONS {
+            bail!(
+                "unlocking with a password would take too much memory or time; the file may be corrupted or malicious"
+            );
+        }
+        argon2::Params::new(mem_kib, iterations, parallelism, None)
+            .map_err(|e| anyhow!("invalid password settings ({e}); the file may be corrupted"))?;
         Ok(Self {
             salt,
             mem_kib,
@@ -327,5 +337,26 @@ mod tests {
         assert_eq!(decoded.encrypted_seed, blob.encrypted_seed);
         assert_eq!(decoded.seed_tag, blob.seed_tag);
         assert_eq!(decoded.argon2, blob.argon2);
+    }
+
+    #[test]
+    fn argon2_meta_rejects_out_of_range_costs() {
+        let decode = |mem_kib, iterations, parallelism| {
+            let meta = Argon2Meta {
+                salt: [0x44; 16],
+                mem_kib,
+                iterations,
+                parallelism,
+            };
+            Argon2Meta::decode(&meta.encode())
+        };
+        assert!(decode(MAX_ARGON2_MEM_KIB, MAX_ARGON2_ITERATIONS, 1).is_ok());
+        assert!(decode(MAX_ARGON2_MEM_KIB + 1, 1, 1).is_err());
+        assert!(decode(8, MAX_ARGON2_ITERATIONS + 1, 1).is_err());
+        assert!(decode(0, 1, 1).is_err());
+        assert!(decode(8, 0, 1).is_err());
+        assert!(decode(8, 1, 0).is_err());
+        assert!(decode(8, 1, 2).is_err());
+        assert!(decode(8, 1, u32::MAX).is_err());
     }
 }

@@ -3,7 +3,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use x_wing::kem::{Decapsulate, Encapsulate};
 use x_wing::{DecapsulationKey, EncapsulationKey, Kem, KeyExport, TryKeyInit, XWingKem};
-use zeroize::Zeroize;
 
 pub const CIPHER_KEY_LEN: usize = 16;
 pub const TAG_LEN: usize = 32;
@@ -29,24 +28,18 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     for p in parts {
         mac.update(p);
     }
-    let mut out = mac.finalize().into_bytes();
-    let mut buf = [0u8; 32];
-    buf.copy_from_slice(&out);
-    let slice: &mut [u8] = out.as_mut();
-    slice.zeroize();
-    buf
+    mac.finalize().into_bytes().into()
 }
 
 pub fn derive_file_secrets(
     shared_secret: &[u8; SHARED_SECRET_LEN],
     file_nonce: &[u8; FILE_NONCE_LEN],
 ) -> ([u8; CIPHER_KEY_LEN], [u8; NONCE_LEN]) {
-    let mut full = hmac_sha256(shared_secret, &[FILE_DERIVATION_LABEL, file_nonce]);
+    let full = hmac_sha256(shared_secret, &[FILE_DERIVATION_LABEL, file_nonce]);
     let mut file_key = [0u8; CIPHER_KEY_LEN];
     let mut base_nonce = [0u8; NONCE_LEN];
     file_key.copy_from_slice(&full[..CIPHER_KEY_LEN]);
     base_nonce.copy_from_slice(&full[CIPHER_KEY_LEN..CIPHER_KEY_LEN + NONCE_LEN]);
-    full.zeroize();
     (file_key, base_nonce)
 }
 
@@ -92,10 +85,9 @@ pub fn kem_decapsulate(seed: &[u8; DK_SEED_LEN], ct: &[u8; KEM_CT_LEN]) -> [u8; 
 fn dk_wrap_params(argon2_key: &[u8; SHARED_SECRET_LEN]) -> ([u8; CIPHER_KEY_LEN], [u8; NONCE_LEN]) {
     let mut wrap_key = [0u8; CIPHER_KEY_LEN];
     wrap_key.copy_from_slice(&argon2_key[..CIPHER_KEY_LEN]);
-    let mut nonce_full = hmac_sha256(argon2_key, &[DK_WRAP_NONCE_LABEL]);
+    let nonce_full = hmac_sha256(argon2_key, &[DK_WRAP_NONCE_LABEL]);
     let mut wrap_nonce = [0u8; NONCE_LEN];
     wrap_nonce.copy_from_slice(&nonce_full[..NONCE_LEN]);
-    nonce_full.zeroize();
     (wrap_key, wrap_nonce)
 }
 

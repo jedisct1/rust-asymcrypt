@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
-use zeroize::Zeroize;
 
 use crate::crypto::SHARED_SECRET_LEN;
-use crate::format::Argon2Meta;
+use crate::format::{Argon2Meta, MAX_ARGON2_ITERATIONS, MAX_ARGON2_MEM_KIB};
 
 pub const DEFAULT_MEM_KIB: u32 = 256 * 1024;
 pub const DEFAULT_ITERATIONS: u32 = 3;
@@ -17,14 +16,16 @@ pub fn resolve_argon2_params(
     let mem_kib = mem_kib.unwrap_or(DEFAULT_MEM_KIB);
     let iterations = iterations.unwrap_or(DEFAULT_ITERATIONS);
     let parallelism = parallelism.unwrap_or(DEFAULT_PARALLELISM);
-    if mem_kib == 0 {
-        bail!("--argon2-mem must be at least 1 KiB");
+    let max_lanes = MAX_ARGON2_MEM_KIB / Params::MIN_M_COST;
+    if !(1..=max_lanes).contains(&parallelism) {
+        bail!("--argon2-lanes must be between 1 and {max_lanes}");
     }
-    if iterations == 0 {
-        bail!("--argon2-iters must be at least 1");
+    let min_mem_kib = Params::MIN_M_COST * parallelism;
+    if !(min_mem_kib..=MAX_ARGON2_MEM_KIB).contains(&mem_kib) {
+        bail!("--argon2-mem must be between {min_mem_kib} and {MAX_ARGON2_MEM_KIB} KiB");
     }
-    if parallelism == 0 {
-        bail!("--argon2-lanes must be at least 1");
+    if !(1..=MAX_ARGON2_ITERATIONS).contains(&iterations) {
+        bail!("--argon2-iters must be between 1 and {MAX_ARGON2_ITERATIONS}");
     }
     Ok((mem_kib, iterations, parallelism))
 }
@@ -49,33 +50,24 @@ pub fn derive_key_from_password(
 }
 
 pub fn read_password(prompt: &str, confirm: bool) -> Result<Vec<u8>> {
-    if let Ok(p) = std::env::var("ASYMCRYPT_PASSWORD") {
-        let mut s = p;
-        let bytes = s.as_bytes().to_vec();
-        s.zeroize();
-        if bytes.is_empty() {
-            bail!("ASYMCRYPT_PASSWORD is empty");
-        }
-        return Ok(bytes);
+    match std::env::var("ASYMCRYPT_PASSWORD") {
+        Ok(p) if p.is_empty() => bail!("ASYMCRYPT_PASSWORD is empty"),
+        Ok(p) => return Ok(p.into_bytes()),
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => bail!("ASYMCRYPT_PASSWORD is not valid UTF-8"),
     }
-    let mut pw = rpassword::prompt_password(prompt).context("reading password")?;
+    let pw = rpassword::prompt_password(prompt).context("reading password")?;
     if pw.is_empty() {
-        pw.zeroize();
         bail!("empty password");
     }
     if confirm {
-        let mut again = rpassword::prompt_password("Confirm password: ")
+        let again = rpassword::prompt_password("Confirm password: ")
             .context("reading password confirmation")?;
-        let matches = again == pw;
-        again.zeroize();
-        if !matches {
-            pw.zeroize();
+        if again != pw {
             bail!("passwords do not match");
         }
     }
-    let bytes = pw.as_bytes().to_vec();
-    pw.zeroize();
-    Ok(bytes)
+    Ok(pw.into_bytes())
 }
 
 pub fn random_salt() -> Result<[u8; 16]> {
