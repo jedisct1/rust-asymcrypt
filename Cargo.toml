@@ -8,6 +8,7 @@ license = "MIT"
 keywords = ["encryption", "public-key", "post-quantum", "cli", "backup"]
 repository = "https://github.com/jedisct1/rust-asymcrypt"
 categories = ["cryptography"]
+include = ["/src/**/*.rs", "/README.md"]
 
 [dependencies]
 aegis = "0.9"
